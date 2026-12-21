@@ -98,7 +98,8 @@ class SunwaysApiConnection:
         if self._token_jar is None:
             return False
 
-        current_lifetime = time.time() - self._token_jar.issued
+        checked_token = self._token_jar
+        current_lifetime = time.time() - checked_token.issued
 
         if current_lifetime < self._token_ttl:
             # Assume TTL good for a login to remain active
@@ -107,14 +108,13 @@ class SunwaysApiConnection:
         try:
             response = await self._do_request("get", _API_AUTH_INFO)
             if response["userInfo"]:
-                # Extend token ttl
-                self._token_ttl += ASSUMED_TOKEN_LIFETIME
+                # A rotated token already has a fresh interval from _do_request.
+                if self._token_jar is checked_token:
+                    self._token_ttl = current_lifetime + ASSUMED_TOKEN_LIFETIME
                 return True
         except (ConnectionFailed, LoginFailed, RequestFailed, KeyError, TypeError):
             pass
 
-        # Reduce token ttl
-        self._token_ttl -= ASSUMED_TOKEN_LIFETIME
         return False
 
     async def request(self, method: str, end_point: str, params=None, json=None, data: Payload | None = None) -> Any:
@@ -131,6 +131,8 @@ class SunwaysApiConnection:
         """Perform a request to the API, and unpack the response."""
 
         url = urljoin(self._url, end_point)
+        if not url.startswith(_API_HOST + "/monitor/"):
+            raise RequestFailed(0, "Invalid portal endpoint")
         session = await self._get_session()
 
         # Note: We need to push back the token in the 'Cookie' and the 'token' header
@@ -149,7 +151,10 @@ class SunwaysApiConnection:
                 json=json,
                 data=data,
                 ssl=self._verify_ssl,
+                allow_redirects=False,
             ) as response:
+                if 300 <= response.status < 400:
+                    raise RequestFailed(response.status, "Unexpected portal redirect")
                 if response.status != 200:
                     if response.content_type == "application/json":
                         content = await response.json(encoding="utf-8")
@@ -168,27 +173,30 @@ class SunwaysApiConnection:
                 if "token" in response.headers:
                     response_token = response.headers["token"]
                     self._token_jar = TokenJar(response_token, time.time())
+                    self._token_ttl = ASSUMED_TOKEN_LIFETIME
 
                 # Unpack response data
-                if "data" in content:
+                if isinstance(content, dict) and "data" in content:
                     return content["data"]
                 return content
 
-        except client_exceptions.ClientConnectionError as err:
-            raise ConnectionFailed(err) from err
-        except client_exceptions.ClientError as err:
-            raise RequestFailed(0, f"Unexpected error: {err}") from None
+        except client_exceptions.ClientConnectionError:
+            raise ConnectionFailed("Portal connection failed") from None
+        except (client_exceptions.ClientError, ValueError):
+            raise RequestFailed(0, "Invalid portal response") from None
 
     def _check_application_errors(self, response):
-        if not isinstance(response, dict):
+        # Never put server-provided messages, identifiers or raw payloads into HA logs.
+        if isinstance(response, list):
             return
-        if "code" not in response:
-            raise RequestFailed(-1, "Unexpected response: " + str(response))
-        if response["code"] == "1000000":
+        if not isinstance(response, dict) or "code" not in response:
+            raise RequestFailed(-1, "Unexpected portal response")
+        code = response["code"]
+        if code in ("1000000", 1000000):
             return
-        if response["code"].lower().startswith("auth_"):
-            raise LoginFailed(response["code"], response["msg"])
-        raise RequestFailed(response["code"], response["msg"])
+        if isinstance(code, str) and code.lower().startswith("auth_"):
+            raise LoginFailed(-1, "Portal authentication rejected")
+        raise RequestFailed(-1, "Portal request rejected")
 
     def _encode_password(self, password: str) -> str:
         # The portal protocol requires MD5 before Base64; used only for protocol compatibility.

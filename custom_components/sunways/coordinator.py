@@ -28,7 +28,7 @@ class SunwaysDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             hass,
             _LOGGER,
             config_entry=entry,
-            name=f"Sunways {entry.title}",
+            name="Sunways",
             update_interval=timedelta(seconds=entry.options.get(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL)),
         )
         self.client, self.station_id = client, entry.data["station_id"]
@@ -43,7 +43,7 @@ class SunwaysDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         except LoginFailed as err:
             raise ConfigEntryAuthFailed from err
         except (TimeoutError, SunwaysClientException, TypeError, ValueError, KeyError) as err:
-            raise UpdateFailed(f"Sunways response unavailable or invalid: {err}") from err
+            raise UpdateFailed(f"Sunways response unavailable or invalid ({type(err).__name__})") from None
         if time.monotonic() >= self._history_next:
             self._history_next = time.monotonic() + HISTORY_INTERVAL.total_seconds()
             try:
@@ -75,7 +75,7 @@ class SunwaysDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """Fetch per-inverter details without failing the station overview."""
         try:
             async with asyncio.timeout(20):
-                if self._device_list is None:
+                if not self._device_list:
                     self._device_list = await self.client.get_devices(self.station_id)
                 details = []
                 for device in self._device_list:
@@ -85,5 +85,5 @@ class SunwaysDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         except LoginFailed as err:
             raise ConfigEntryAuthFailed from err
         except (TimeoutError, SunwaysClientException, TypeError, ValueError, KeyError) as err:
-            _LOGGER.debug("Sunways device details unavailable: %s", err)
+            _LOGGER.debug("Sunways device details unavailable (%s)", type(err).__name__)
             return []
